@@ -18,6 +18,7 @@ from tkinter import ttk, filedialog, messagebox
 import config
 import startup
 import updater
+import instance_guard
 from version import __version__, APP_NAME, APP_TITLE, UPDATE_API_URL
 from watcher import CopyPair, WatchEngine
 
@@ -35,7 +36,7 @@ class App(tk.Tk):
     # この回数待っても一部の監視元しか見えない場合は、見える組だけで開始する
     AUTOSTART_PARTIAL_AFTER = 12
 
-    def __init__(self, autostart=False):
+    def __init__(self, autostart=False, show=False):
         super().__init__()
         self.title(f"{APP_TITLE}  v{__version__}")
         self.geometry("720x560")
@@ -82,10 +83,11 @@ class App(tk.Tk):
         self._quitting = False
         self._create_tray_icon()
 
-        # スタートアップ起動時は自動で監視開始（ウィンドウは出さずトレイ常駐）
+        # スタートアップ起動時は自動で監視開始（ウィンドウは出さずトレイ常駐）。
+        # --show（画面を開いたまま更新した後の再起動）はウィンドウを表示したまま。
         self._autostart_tries = 0
         if autostart:
-            if HAS_TRAY:
+            if HAS_TRAY and not show:
                 self.withdraw()
             self.after(300, lambda: self._start(autostart=True))
 
@@ -208,6 +210,13 @@ class App(tk.Tk):
             self._autostart_tries += 1
             missing = [p.src for p in configured if not p.valid()]
             if not valid or self._autostart_tries <= self.AUTOSTART_PARTIAL_AFTER:
+                if not valid and self._autostart_tries == self.AUTOSTART_PARTIAL_AFTER:
+                    # 約2分たっても監視元が1つも見えない: 再試行は続けつつ、
+                    # 非表示のまま止まっていることに誰も気づかない、を防ぐため画面で知らせる
+                    self._log("[自動起動] 監視元が見つからないため、まだ監視を開始できていません。"
+                              "フォルダ（ネットワークドライブ）を確認してください。")
+                    if self.state() == "withdrawn":
+                        self._show_window()
                 if self._autostart_tries == 1 or self._autostart_tries % 6 == 0:
                     self._log(f"[自動起動] 監視元がまだ見つかりません（ネットワークドライブ接続待ち）: "
                               f"{'、'.join(missing)}")
@@ -224,6 +233,9 @@ class App(tk.Tk):
             if autostart:
                 self._log("[自動起動] 監視ペアが設定されていないため開始できません。"
                           "フォルダを指定して［監視開始］を押してください。")
+                # 非表示のまま止まっていることに誰も気づかない、を防ぐ
+                if self.state() == "withdrawn":
+                    self._show_window()
                 return
             messagebox.showwarning("設定不足",
                                    "有効な監視元フォルダとコピー先フォルダを\n少なくとも 1 組指定してください。")
@@ -309,9 +321,11 @@ class App(tk.Tk):
                f"現行: v{__version__}\n\n更新しますか？（更新後に再起動します）")
         if not messagebox.askyesno("更新があります", msg):
             return
-        # 監視中に更新した場合は、再起動後に自動で監視を再開する
+        # 監視中に更新した場合は、再起動後に自動で監視を再開する。
+        # 見え方も今のまま（画面を開いて更新したなら再起動後も表示する）
         ok, detail = updater.download_and_apply(info["url"],
-                                                autostart=self.engine.running)
+                                                autostart=self.engine.running,
+                                                show=self.state() != "withdrawn")
         self._log(f"[更新] {detail}")
         if ok:
             self.after(500, self._quit_for_update)
@@ -322,9 +336,13 @@ class App(tk.Tk):
         if self._quitting:
             return
         self._quitting = True
-        self.engine.stop()
-        self._stop_tray()
-        self.destroy()
+        # 途中で例外が出ても必ず終了まで進める（止まると監視停止済みのまま
+        # 多重起動防止を握り続け、更新後の新版が起動を諦めるため）
+        for step in (self.engine.stop, self._stop_tray, self.destroy):
+            try:
+                step()
+            except Exception:
+                pass
         sys.exit(0)
 
     # ---------- ログ ----------
@@ -407,10 +425,11 @@ class App(tk.Tk):
         if self._quitting:
             return
         self._quitting = True
-        self._save_cfg()
-        self.engine.stop()
-        self._stop_tray()
-        self.destroy()
+        for step in (self._save_cfg, self.engine.stop, self._stop_tray, self.destroy):
+            try:
+                step()
+            except Exception:
+                pass
 
 
 def _selftest_update():
@@ -504,10 +523,9 @@ def _selftest_realtime():
 def _acquire_single_instance() -> bool:
     """名前付きミューテックスで二重起動を防止。既に起動済みなら False。
     トレイ常駐化でウィンドウが見えず「起動していない」と誤解して再起動
-    →二重監視（同一コピー先へ同時書き込み）になる事故を防ぐ。"""
-    kernel32 = ctypes.windll.kernel32
-    kernel32.CreateMutexW(None, False, f"Local\\{APP_NAME}_single_instance")
-    return kernel32.GetLastError() != 183  # ERROR_ALREADY_EXISTS
+    →二重監視（同一コピー先へ同時書き込み）になる事故を防ぐ。
+    名前は v1.1.5 と同じ（更新の途中で旧版と新版が互いを見失わないため）。"""
+    return instance_guard.acquire(f"Local\\{APP_NAME}_single_instance")
 
 
 def main():
@@ -521,15 +539,19 @@ def main():
         _selftest_apply()
         return
     autostart = "--autostart" in sys.argv
+    show = "--show" in sys.argv
     if not _acquire_single_instance():
-        if not autostart:
+        # 手動（ランチャー含む）の 2 つ目は、動いている方の画面を前面に出して終わる
+        if not autostart and not instance_guard.show_existing():
             ctypes.windll.user32.MessageBoxW(
                 None,
                 f"{APP_TITLE}は既に起動しています。\nタスクトレイのアイコンから開いてください。",
                 APP_TITLE, 0x40)
         return
-    app = App(autostart=autostart)
+    app = App(autostart=autostart, show=show)
     app.mainloop()
+    # 残ったスレッド等でプロセスが終わらず多重起動防止を握り続けるのを防ぐ
+    instance_guard.exit_watchdog()
 
 
 if __name__ == "__main__":

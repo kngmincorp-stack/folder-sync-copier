@@ -102,11 +102,25 @@ def is_frozen() -> bool:
     return getattr(sys, "frozen", False)
 
 
-def download_and_apply(download_url: str, timeout=60, autostart=False):
+def relaunch_args_for(autostart=False, show=False) -> str:
+    """更新後の再起動に付ける引数。
+    autostart: 再起動後に自動で監視を開始する（--autostart）
+    show: --autostart でもウィンドウを表示したまま起動する（--show。
+          画面を開いて更新したのに再起動後に隠れる、を防ぐ）"""
+    args = ""
+    if autostart:
+        args += " --autostart"
+        if show:
+            args += " --show"
+    return args
+
+
+def download_and_apply(download_url: str, timeout=60, autostart=False, show=False):
     """
     新しい exe をダウンロードし、バッチ経由で自身を差し替えて再起動する。
     exe 実行時のみ有効（スクリプト実行時は False を返す）。
     autostart=True なら再起動後に自動で監視を開始する（--autostart 付きで起動）。
+    show=True なら再起動後もウィンドウを表示する（--show）。
     """
     if not is_frozen():
         return False, "exe 実行時のみ自動更新できます（開発中はスキップ）。"
@@ -167,7 +181,7 @@ def download_and_apply(download_url: str, timeout=60, autostart=False):
     #       から python DLL を読もうとして『Failed to load Python DLL /
     #       指定されたモジュールが見つかりません』で起動に失敗する。
     #       → bat 内で明示的に消し、Popen にも除去済み環境を渡す（二重防御）。
-    relaunch_args = " --autostart" if autostart else ""
+    relaunch_args = relaunch_args_for(autostart, show)
     bat = os.path.join(tmp_dir, f"{APP_NAME}_update.bat")
     bat_content = (
         "@echo off\r\n"
